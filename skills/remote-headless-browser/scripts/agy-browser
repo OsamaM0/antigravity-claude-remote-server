@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# agy-browser: headless Chrome/Chromium for Antigravity's /browser subagent on a headless Linux server.
+#
+#   agy-browser status | start | stop | restart | port | doctor
+#   agy-browser install [--user USER]     (root) install Chrome/Chromium + fonts and the agy-browser@USER service
+#   agy-browser run                       foreground launch (what the systemd service runs)
+#
+# The browser listens on 127.0.0.1 only, with an ephemeral port (--remote-debugging-port=0), and writes
+# DevToolsActivePort into its profile, ~/.config/agy-browser. /browser looks for it in ~/.config/google-chrome, which
+# becomes a link to that profile: Chrome refuses remote debugging on its own default folder (~/.config/google-chrome),
+# so the profile itself must live elsewhere.
+# Settings (environment): AGY_BROWSER_BIN, AGY_BROWSER_PROFILE (default ~/.config/agy-browser), AGY_BROWSER_LANG
+# (e.g. ar), AGY_BROWSER_USER (when run as root: the unprivileged user that runs the browser, so its sandbox stays on).
+set -euo pipefail
+
+PROFILE=${AGY_BROWSER_PROFILE:-$HOME/.config/agy-browser}
+LOOK=$HOME/.config/google-chrome          # where Antigravity's /browser reads DevToolsActivePort
+if [ "$(id -u)" = 0 ] && [ -n "${AGY_BROWSER_USER:-}" ] && [ -z "${AGY_BROWSER_PROFILE:-}" ]; then
+  # Root's agent, the user's browser: everything below reads the user's profile.
+  PROFILE=$(getent passwd "$AGY_BROWSER_USER" | cut -d: -f6)/.config/agy-browser
+fi
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/agy-browser
+UNIT_DIR=/etc/systemd/system
+SELF=$(readlink -f "$0")
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'agy-browser: %s\n' "$*" >&2; exit 1; }
+
+find_bin() {
+  if [ -n "${AGY_BROWSER_BIN:-}" ]; then printf '%s' "$AGY_BROWSER_BIN"; return; fi
+  local b
+  for b in google-chrome-stable google-chrome chromium chromium-browser; do
+    if command -v "$b" >/dev/null 2>&1; then
+      # Ubuntu's chromium is a snap: it cannot write ~/.config/google-chrome, skip it if anything else exists.
+      if grep -qs snap "$(command -v "$b")" || [[ $(readlink -f "$(command -v "$b")") == /snap/* ]]; then
+        snap_bin=${snap_bin:-$(command -v "$b")}; continue
+      fi
+      command -v "$b"; return
+    fi
+  done
+  [ -z "${snap_bin:-}" ] || { printf '%s' "$snap_bin"; return; }
+  return 1
+}
+
+port() { [ -f "$PROFILE/DevToolsActivePort" ] && head -1 "$PROFILE/DevToolsActivePort"; }
+
+alive() {
+  local p; p=$(port 2>/dev/null) || return 1
+  [ -n "$p" ] && curl -sf --max-time 3 "http://127.0.0.1:$p/json/version" >/dev/null 2>&1
+}
+
+unit() { printf 'agy-browser@%s.service' "$(id -un)"; }
+managed() { systemctl cat "$(unit)" >/dev/null 2>&1 && systemctl is-enabled --quiet "$(unit)" 2>/dev/null; }
+sys() {  # systemctl as root, or through a passwordless sudo rule for systemctl if the server has one
+  if [ "$(id -u)" = 0 ]; then systemctl "$@"; else sudo -n systemctl "$@"; fi
+}
+
+flags() {
+  local f=(--headless=new --disable-gpu --remote-debugging-port=0
+           "--user-data-dir=$PROFILE" --window-size=1440,900 --no-first-run --no-default-browser-check
+           --disable-dev-shm-usage)
+  [ -z "${AGY_BROWSER_LANG:-}" ] || f+=("--lang=$AGY_BROWSER_LANG")
+  printf '%s\n' "${f[@]}" about:blank
+}
+
+# ~/.config/google-chrome -> the profile. A real folder there (an earlier profile) becomes the profile if there is none
+# yet (sign-ins are kept), otherwise it is moved aside.
+link_look() {  # link_look LOOK_PATH PROFILE_PATH
+  local look=$1 prof=$2
+  [ "$(readlink -f "$look" 2>/dev/null)" = "$(readlink -f "$prof" 2>/dev/null)" ] && [ -L "$look" ] && return 0
+  mkdir -p "$(dirname "$look")"
+  if [ -L "$look" ]; then rm -f "$look"
+  elif [ -d "$look" ]; then
+    if [ ! -e "$prof" ]; then mv "$look" "$prof"; else mv "$look" "$look.bak.$(date +%s)"; fi
+  fi
+  ln -sfn "$prof" "$look"
+}
+
+clean_locks() {
+  rm -f "$PROFILE/SingletonLock" "$PROFILE/SingletonSocket" "$PROFILE/SingletonCookie" "$PROFILE/DevToolsActivePort"
+}
+
+run() {  # foreground; systemd's ExecStart
+  [ "$(id -u)" != 0 ] || die "do not run the browser as root (its sandbox would be off); use AGY_BROWSER_USER"
+  local bin; bin=$(find_bin) || die "no Chrome/Chromium found (as root: agy-browser install)"
+  link_look "$LOOK" "$PROFILE"
+  install -d -m 700 "$PROFILE"
+  clean_locks
+  mapfile -t f < <(flags)
+  exec env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS "$bin" "${f[@]}"
+}
+
+wait_up() {
+  local i
+  for i in $(seq 1 30); do alive && return 0; sleep 0.5; done
+  return 1
+}
+
+start() {
+  if alive; then say "running on 127.0.0.1:$(port)"; return 0; fi
+  if [ "$(id -u)" = 0 ]; then
+    local u=${AGY_BROWSER_USER:-}
+    [ -n "$u" ] && [ "$u" != root ] || die "as root, set AGY_BROWSER_USER=<an unprivileged user> (or run as that user)"
+    local uhome; uhome=$(getent passwd "$u" | cut -d: -f6)
+    [ -n "$uhome" ] || die "no user $u"
+    # root's agent reads /root/.config/google-chrome: point it at the user's profile (never move root's files there).
+    install -d -o "$u" -g "$u" -m 700 "$uhome/.config"
+    mkdir -p "$HOME/.config"
+    if [ "$(readlink "$LOOK" 2>/dev/null)" != "$PROFILE" ]; then
+      [ ! -e "$LOOK" ] || [ -L "$LOOK" ] || mv "$LOOK" "$LOOK.bak.$(date +%s)"
+      ln -sfn "$PROFILE" "$LOOK"
+    fi
+    if systemctl cat "agy-browser@$u.service" >/dev/null 2>&1; then
+      systemctl start "agy-browser@$u.service"
+    else
+      runuser -u "$u" -- env HOME="$uhome" AGY_BROWSER_LANG="${AGY_BROWSER_LANG:-}" setsid "$SELF" run \
+        >"/tmp/agy-browser-$u.log" 2>&1 < /dev/null &
+    fi
+  elif managed && sys start "$(unit)" 2>/dev/null; then
+    :
+  else
+    mkdir -p "$STATE"
+    setsid "$SELF" run >"$STATE/browser.log" 2>&1 < /dev/null &
+    echo $! > "$STATE/pid"
+  fi
+  wait_up || die "the browser did not come up; see agy-browser doctor"
+  say "running on 127.0.0.1:$(port)"
+}
+
+stop() {
+  if [ "$(id -u)" = 0 ] && [ -n "${AGY_BROWSER_USER:-}" ] && systemctl cat "agy-browser@$AGY_BROWSER_USER.service" >/dev/null 2>&1; then
+    systemctl stop "agy-browser@$AGY_BROWSER_USER.service"
+  elif [ "$(id -u)" != 0 ] && managed && sys stop "$(unit)" 2>/dev/null; then
+    :
+  elif [ -f "$STATE/pid" ]; then
+    kill -- "-$(cat "$STATE/pid")" 2>/dev/null || kill "$(cat "$STATE/pid")" 2>/dev/null || true
+    rm -f "$STATE/pid"
+  else
+    pkill -u "$(id -un)" -f -- "--user-data-dir=$PROFILE" 2>/dev/null || true
+  fi
+  sleep 1
+  clean_locks
+  say "stopped"
+}
+
+doctor() {
+  local bin ok=1
+  if bin=$(find_bin); then say "browser:   $bin ($("$bin" --version 2>/dev/null || echo '?'))"
+    if [[ $(readlink -f "$bin") == /snap/* ]] || grep -qs snap "$bin"; then
+      say "WARNING:   snap browser: it cannot use $PROFILE; install Google Chrome (.deb) or set AGY_BROWSER_PROFILE under ~/snap"
+    fi
+  else say "browser:   MISSING (root: agy-browser install)"; ok=0; fi
+  say "profile:   $PROFILE"
+  say "user:      $(id -un)$([ "$(id -u)" = 0 ] && echo ' (root: the browser runs as AGY_BROWSER_USER)')"
+  say "userns:    max_user_namespaces=$(sysctl -n user.max_user_namespaces 2>/dev/null || echo ?)"
+  if managed; then say "service:   $(unit) $(systemctl is-active "$(unit)" 2>/dev/null)"; fi
+  if alive; then
+    local p; p=$(port)
+    say "CDP:       http://127.0.0.1:$p  ($(curl -sf "http://127.0.0.1:$p/json/version" | grep -o '"Browser": *"[^"]*"' | cut -d'"' -f4))"
+    if command -v ss >/dev/null && ss -tln 2>/dev/null | grep -q "0.0.0.0:$p\b"; then say "WARNING:   CDP port is open on all interfaces"; ok=0; fi
+  else
+    say "CDP:       not running (agy-browser start)"; ok=0
+    [ ! -f "$STATE/browser.log" ] || { say "last log:"; tail -5 "$STATE/browser.log"; }
+  fi
+  [ $ok = 1 ]
+}
+
+install_system() {
+  [ "$(id -u)" = 0 ] || die "install needs root (or ask the server admin to run: sudo agy-browser install --user $(id -un))"
+  local u=""
+  while [ $# -gt 0 ]; do case $1 in --user) u=${2:?}; shift 2 ;; *) die "unknown arg $1" ;; esac; done
+  . /etc/os-release
+  if find_bin >/dev/null && ! [[ $(readlink -f "$(find_bin)") == /snap/* ]]; then
+    say "browser already installed: $(find_bin)"
+  elif command -v apt-get >/dev/null; then
+    if [ "${ID:-}" = ubuntu ] || [[ " ${ID_LIKE:-} " == *" ubuntu "* ]]; then
+      # Ubuntu ships Chromium only as a snap: use Google Chrome's .deb (has its own sandbox helper).
+      [ "$(dpkg --print-architecture)" = amd64 ] || die "Google Chrome is amd64 only; install a non-snap Chromium yourself"
+      install -d -m 755 /etc/apt/keyrings
+      curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor --yes -o /etc/apt/keyrings/google-chrome.gpg
+      echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+        > /etc/apt/sources.list.d/google-chrome.list
+      apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq google-chrome-stable fonts-noto-core >/dev/null
+    else
+      apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq chromium fonts-noto-core >/dev/null
+    fi
+  elif command -v dnf >/dev/null; then
+    dnf install -y -q epel-release >/dev/null 2>&1 || true
+    dnf install -y -q chromium google-noto-sans-arabic-fonts google-noto-sans-fonts >/dev/null
+  else
+    die "unknown package manager: install Chrome or Chromium yourself"
+  fi
+  install -m 755 "$SELF" /usr/local/bin/agy-browser
+  cat > "$UNIT_DIR/agy-browser@.service" <<'EOF'
+[Unit]
+Description=Headless browser for Antigravity /browser (loopback CDP) for %i
+After=network.target
+
+[Service]
+Type=simple
+User=%i
+ExecStart=/usr/local/bin/agy-browser run
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+MemoryHigh=1536M
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  if [ -n "$u" ]; then
+    id "$u" >/dev/null 2>&1 || die "no user $u"
+    systemctl enable --now "agy-browser@$u.service" >/dev/null
+    say "agy-browser@$u.service enabled"
+  fi
+  say "installed: $(find_bin)"
+}
+
+case ${1:-status} in
+  status)  if alive; then say "running on 127.0.0.1:$(port)"; else say "not running"; exit 1; fi ;;
+  start)   start ;;
+  stop)    stop ;;
+  restart) stop; start ;;
+  port)    alive || die "not running (agy-browser start)"; port ;;
+  doctor)  doctor ;;
+  run)     run ;;
+  install) shift; install_system "$@" ;;
+  -h|--help|help) sed -n 2,11p "$SELF" ;;
+  *) die "unknown command $1 (status|start|stop|restart|port|doctor|install|run)" ;;
+esac

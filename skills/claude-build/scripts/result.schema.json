@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "summary", "files_changed", "verify", "test_plan", "blockers"],
+  "properties": {
+    "status": { "enum": ["done", "partial", "blocked"] },
+    "summary": { "type": "string", "description": "At most 3 sentences: what changed and why." },
+    "files_changed": { "type": "array", "items": { "type": "string" } },
+    "verify": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cmd", "result"],
+        "properties": {
+          "cmd": { "type": "string" },
+          "result": { "enum": ["pass", "fail", "skipped"] },
+          "detail": { "type": "string", "description": "One line: failing assertion/error, or why skipped." }
+        }
+      }
+    },
+    "test_plan": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Concrete checks for the caller in a real environment: endpoint or UI path, input, expected result, log line to look for."
+    },
+    "blockers": { "type": "array", "items": { "type": "string" }, "description": "One precise question per blocker." }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings"],
+  "properties": {
+    "verdict": { "enum": ["approve", "changes_requested"] },
+    "summary": { "type": "string", "description": "At most 2 sentences." },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "issue", "fix"],
+        "properties": {
+          "severity": { "enum": ["blocker", "major", "minor"] },
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "issue": { "type": "string", "description": "What is wrong and the concrete scenario that triggers it." },
+          "fix": { "type": "string", "description": "The smallest change that fixes it." }
+        }
+      }
+    }
+  }
+}
