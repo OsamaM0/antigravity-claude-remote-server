@@ -102,7 +102,15 @@ claude-task review [--base REF] [--spec FILE] [--focus TEXT] [--deep]
 claude-task route <task.md>          which tier auto would pick, and why
 claude-task scope <task.md>          changed files vs the spec's SCOPE
 claude-task runs [N] | usage [--days N] | doctor
+claude-task watch [N] [--once]       tail Claude CLI activity live
 ```
+
+### Watch Claude CLI live
+
+`claude-task` streams the active model and Claude's tool calls live to stderr and to
+`~/.local/state/claude-task/live.log` (`CLAUDE_QUIET=1` silences stderr only). Run
+`claude-task watch` in a side terminal to watch Claude work in real time, and
+`claude --resume <session_id>` to open any session directly in Claude CLI.
 
 | tier | default model | effort | cap per call | auto picks it for |
 |---|---|---|---|---|

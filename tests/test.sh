@@ -37,11 +37,14 @@ case ${FAKE_MODE:-done} in
   ask)     echo '{"structured_output":{"answer":"in a.ts","references":[{"path":"a.ts","line":3}],"confidence":"high"},"session_id":"s2","total_cost_usd":0.01,"num_turns":2}' ;;
   approve) echo '{"structured_output":{"verdict":"approve","summary":"fine","findings":[]},"session_id":"s3","total_cost_usd":0.05,"num_turns":2}' ;;
   changes) echo '{"structured_output":{"verdict":"changes_requested","summary":"bug","findings":[{"severity":"major","file":"a","line":1,"issue":"x","fix":"y"}]},"session_id":"s3","total_cost_usd":0.05,"num_turns":2}' ;;
+  stream)  echo '{"type":"system","subtype":"init","model":"fake-model","session_id":"s9"}'
+           echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"src/new.ts"}},{"type":"tool_use","name":"Bash","input":{"command":"npm test"}},{"type":"tool_use","name":"StructuredOutput","input":{"status":"done"}}]}}'
+           echo '{"type":"result","subtype":"success","is_error":false,"structured_output":{"status":"done","summary":"ok","files_changed":[],"verify":[],"test_plan":[],"blockers":[]},"session_id":"s9","total_cost_usd":0.2,"num_turns":4}' ;;
   junk)    echo 'not json'; echo boom >&2; exit 1 ;;
 esac
 EOF
 chmod +x "$T/claude"
-export CLAUDE_BIN="$T/claude" FAKE_ARGS="$T/args" CLAUDE_TASK_LEDGER="$T/ledger.jsonl"
+export CLAUDE_BIN="$T/claude" FAKE_ARGS="$T/args" CLAUDE_TASK_LEDGER="$T/ledger.jsonl" CLAUDE_TASK_LIVE_LOG="$T/default-live.log"
 unset CLAUDE_DAILY_BUDGET CLAUDE_AUTO_MAX CLAUDE_QUICK_MODEL CLAUDE_GENERAL_MODEL CLAUDE_BUILD_MODEL CLAUDE_EXTRA_TOOLS CLAUDE_HOST_NOTE
 spec() { printf 'TASK: do it\nSCOPE: a\nCONTEXT:\n- x\nCHANGE:\n1. one\nVERIFY:\n- %s\nDONE_WHEN: tests pass\n' "${1:-git status}"; }
 mkspec() {  # mkspec SCOPE TASK STEP...
@@ -155,6 +158,23 @@ check "scope command -> exit 3 with files outside SCOPE" $rc 3
 check "scope command lists them, without artifacts" "$(jq -c '.out_of_scope | sort' <<<"$out")" '["b","other.txt"]'
 out=$(cd "$Q" && mkspec 'a, b, other.txt, src/**' 'x' one | bash "$TASK" scope -); rc=$?
 check "folders and globs match" "$rc $(jq -r .scope_ok <<<"$out")" "0 true"
+
+echo "live progress"
+LL="$T/live.log"
+out=$(cd "$Q" && mkspec a 'edit a' one | FAKE_MODE=stream CLAUDE_TASK_LIVE_LOG="$LL" bash "$TASK" general - 2>"$T/stderr"); rc=$?
+check "stream: exit 0, one JSON line on stdout" "$rc $(printf '%s\n' "$out" | wc -l | tr -d ' ') $(jq -r .session_id <<<"$out")" "0 1 s9"
+check "stream: result fields kept" "$(jq -r '"\(.status) \(.turns) \(.cost_usd)"' <<<"$out")" "done 4 0.2"
+has "stream: stderr shows the model" "fake-model" "$T/stderr"
+has "stream: stderr shows a Write call" "Write src/new.ts" "$T/stderr"
+has "stream: live log shows a Bash call" "Bash npm test" "$LL"
+hasnt "stream: StructuredOutput is skipped" "StructuredOutput" "$LL"
+has "stream: completion logs the resume command" "claude --resume s9" "$LL"
+rm -f "$LL"
+out=$(cd "$Q" && mkspec a 'edit a' one | FAKE_MODE=stream CLAUDE_QUIET=1 CLAUDE_TASK_LIVE_LOG="$LL" bash "$TASK" general - 2>"$T/stderr"); rc=$?
+check "quiet: stdout JSON, empty stderr" "$rc $(jq -r .status <<<"$out") $(wc -c < "$T/stderr" | tr -d ' ')" "0 done 0"
+has "quiet: live log still written" "Write src/new.ts" "$LL"
+out=$(CLAUDE_TASK_LIVE_LOG="$LL" bash "$TASK" watch 5 --once); rc=$?
+check "watch --once exits 0 with recent lines" "$rc $(grep -c 'claude --resume s9' <<<"$out")" "0 1"
 
 echo "ask (read-only)"
 out=$(cd "$Q" && FAKE_MODE=ask bash "$TASK" ask "where is it?"); rc=$?

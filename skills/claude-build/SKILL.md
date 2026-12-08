@@ -63,9 +63,14 @@ When that word is only incidental (a PDF layout, a button on the invoice page, a
 CSS), write `TIER: general`. Logic that decides money, access or data stays on `build`.
 
 ## 4. Run
+First run `claude-task route <spec>` and tell the user in one short line which model/tier is
+running (e.g. `Running claude-sonnet-5-5 (general)...`), then:
 ```sh
 claude-task auto .agents/runs/task-<slug>.md
 ```
+stderr and `claude-task watch` (another terminal) show Claude's live tool calls; the run ends
+with `claude --resume <session_id>` to open it in Claude CLI.
+
 Prints one JSON line: `status, summary, files_changed, files_touched, out_of_scope, scope_ok,
 artifacts, verify[], test_plan[], blockers[], tier, route_reason, session_id, model, cost_usd,
 turns, spent_today_usd`. `files_touched` and `out_of_scope` come from git (the working tree

@@ -16,6 +16,7 @@ The builder session is biased towards its own work. A new session with no build 
 the diff cold, which is what catches the bugs.
 
 ## Run (inside the project's git repository)
+Right before calling `claude-task`, tell the user which model is running (Sonnet, or Opus with `--deep`).
 ```sh
 claude-task review                                   # uncommitted changes vs HEAD (Sonnet)
 claude-task review --spec .agents/runs/task-x.md     # also checks TASK, SCOPE and DONT were respected

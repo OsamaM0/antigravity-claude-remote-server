@@ -8,6 +8,7 @@
 #   claude-task scope <task.md> [--base REF]  changed files vs the spec's SCOPE (no Claude call)
 #   claude-task runs [N]                      this project's last N runs (default 10): status, cost, session id
 #   claude-task usage [--days N]              spend per day, model, tier, mode and project (default 7 days)
+#   claude-task watch [N] [--once]            follow the live log of Claude's progress (last N lines first, default 20)
 #   claude-task doctor                        what is installed and configured
 #
 # Run it from inside the project (any folder of its git repository).
@@ -34,12 +35,15 @@
 # e.g. Bash(sh scripts/test.sh*) Bash(bundle exec rails test*)), CLAUDE_HOST_NOTE (one line of host facts for
 # Claude), CLAUDE_SCOPE_IGNORE (space-separated globs of generated files, e.g. gen/* *.snap, reported as artifacts
 # instead of out of scope). CLAUDE_ALLOW_BIG=1 lifts the spec size caps (5000 bytes, 4 CHANGE steps).
+# Live progress (model, tool calls, result) goes to stderr and to the live log (CLAUDE_TASK_LIVE_LOG, default
+# ~/.local/state/claude-task/live.log); CLAUDE_QUIET=1 silences stderr only. stdout is unchanged.
 set -euo pipefail
 
 SELF=$(readlink -f "$0")
 HERE=$(cd "$(dirname "$SELF")" && pwd)
 ORIG_PWD=$PWD
 LEDGER=${CLAUDE_TASK_LEDGER:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-task/ledger.jsonl}
+LIVE_LOG=${CLAUDE_TASK_LIVE_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-task/live.log}
 TODAY=$(date +%F)
 ROOT="" MODE="" TIER="" MODEL="" EFFORT="" BUDGET="" OUT="" RC=0 SCOPE_JSON='[]' R_TIER="" R_REASON=""
 TOOLS="" SCHEMA="" CONTRACT="" TMPD="" CLAUDE=""
@@ -61,11 +65,18 @@ load_conf() {
     case $key in
       CLAUDE_QUICK_MODEL|CLAUDE_GENERAL_MODEL|CLAUDE_BUILD_MODEL|CLAUDE_QUICK_EFFORT|CLAUDE_GENERAL_EFFORT|\
       CLAUDE_BUILD_EFFORT|CLAUDE_QUICK_BUDGET|CLAUDE_GENERAL_BUDGET|CLAUDE_BUILD_BUDGET|CLAUDE_DAILY_BUDGET|\
-      CLAUDE_AUTO_MAX|CLAUDE_EXTRA_TOOLS|CLAUDE_HOST_NOTE|CLAUDE_SCOPE_IGNORE)
+      CLAUDE_AUTO_MAX|CLAUDE_EXTRA_TOOLS|CLAUDE_HOST_NOTE|CLAUDE_SCOPE_IGNORE|CLAUDE_TASK_LIVE_LOG|CLAUDE_QUIET)
         val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
-        [ -n "${!key+x}" ] || export "$key=$val" ;;
+        [ -n "${!key+x}" ] || export "$key=$val"
+        [ "$key" != CLAUDE_TASK_LIVE_LOG ] || LIVE_LOG=$CLAUDE_TASK_LIVE_LOG ;;
     esac
   done < "$conf"
+}
+
+live_log() {  # live_log TEXT: a timestamped line to the live log and (unless CLAUDE_QUIET=1) stderr
+  local line; line="[$(date +%H:%M:%S)] $*"
+  { mkdir -p "$(dirname "$LIVE_LOG")" && printf '%s\n' "$line" >> "$LIVE_LOG"; } 2>/dev/null || true
+  [ "${CLAUDE_QUIET:-}" = 1 ] || printf '%s\n' "$line" >&2
 }
 
 need_repo() {
@@ -263,25 +274,55 @@ DENY_ALWAYS=("Bash(git push*)" "Bash(git commit*)" "Bash(git checkout*)" "Bash(g
 READ_ONLY=(Read Glob Grep "Bash(git diff*)" "Bash(git log *)" "Bash(git show *)" "Bash(git status*)" "Bash(git grep *)"
   "Bash(git blame *)" "Bash(git ls-files*)" "Bash(ls *)" "Bash(wc *)")
 
+# Reads Claude's stream-json on stdin. Output: "L<text>" = a progress line, "R<json or raw>" = a result candidate.
+STREAM_JQ='
+  . as $line | (try fromjson catch null) as $j
+  | if ($j | type) != "object" then "R" + $line
+    elif $j.type == "system" then (if $j.subtype == "init" then "L● model " + ($j.model // "?") else empty end)
+    elif $j.type == "assistant" then
+      ($j.message.content // [])[]? | select(.type == "tool_use") | select(.name != "StructuredOutput")
+      | (.input // {}) as $i
+      | (if .name == "Bash" then (($i.command // "") | split("\n")[0] | .[0:100])
+         elif (.name == "Read" or .name == "Edit" or .name == "Write") then ($i.file_path // $i.path // "")
+         elif (.name == "Glob" or .name == "Grep") then ($i.pattern // "")
+         else "" end) as $t
+      | "L  ↳ " + .name + (if $t != "" then " " + $t else "" end)
+    elif $j.type == "result" or ($j | has("type") | not) then "R" + ($j | tojson)
+    else empty end'
+
 invoke() {  # invoke PROMPT: runs Claude with the globals set by the caller
+  local kind line
+  live_log "▶ ${MODE^^}  $MODEL (tier: $TIER, effort: $EFFORT, cap: \$$BUDGET) [$(basename "${ROOT:-$PWD}")]${R_REASON:+ - $R_REASON}"
+  : >"$OUT"
   set +e
   "$CLAUDE" -p "$1" \
     --model "$MODEL" --effort "$EFFORT" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
     --tools "$TOOLS" --strict-mcp-config --disable-slash-commands \
     --setting-sources project \
-    --output-format json \
+    --output-format stream-json --verbose \
     --json-schema "$(cat "$HERE/$SCHEMA")" \
     --append-system-prompt-file "$HERE/$CONTRACT" \
     --allowedTools "${ALLOWED[@]}" \
     --disallowedTools "${DENIED[@]}" \
     --max-budget-usd "$BUDGET" \
-    >"$OUT" 2>"$OUT.err" </dev/null
-  RC=$?
+    2>"$OUT.err" </dev/null \
+  | jq -Rr --unbuffered "$STREAM_JQ" \
+  | while IFS= read -r line; do
+      kind=${line:0:1}; line=${line:1}
+      if [ "$kind" = L ]; then live_log "$line"; else printf '%s\n' "$line" >"$OUT"; fi
+    done
+  RC=${PIPESTATUS[0]}
   set -e
 }
 
 finish() {  # finish RESULT_JSON EXIT: log it, add today's spend, print it, exit
+  local sum
   ledger_add "$1"
+  sum=$(jq -r --arg model "$MODEL" '
+    (if (.status == "done" or .status == "approve") then "✓" else "✗" end) + " " + (.status // "error") + "  " + $model
+    + "  turns " + ((.turns // "?") | tostring) + "  cost $" + ((.cost_usd // 0) | tostring)
+    + (if (.session_id // "") != "" then "  claude --resume " + .session_id else "" end)' <<<"$1" 2>/dev/null || true)
+  [ -z "$sum" ] || live_log "$sum"
   jq -c --argjson s "$(spent_today)" '. + {spent_today_usd: ($s * 1000 | round / 1000)}' <<<"$1"
   exit "$2"
 }
@@ -589,6 +630,20 @@ cmd_usage() {
        by_model:($r | by("model")), by_tier:($r | by("tier")), by_mode:($r | by("mode")), by_project:($r | by("project"))}'
 }
 
+cmd_watch() {
+  local n=20 once=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --once) once=1; shift ;;
+      *) [[ $1 =~ ^[1-9][0-9]*$ ]] || die2 "watch takes a number and/or --once"; n=$1; shift ;;
+    esac
+  done
+  { mkdir -p "$(dirname "$LIVE_LOG")" && touch "$LIVE_LOG"; } 2>/dev/null || die2 "cannot create $LIVE_LOG"
+  printf '== live log: %s (Ctrl-C to stop) ==\n' "$LIVE_LOG"
+  if [ $once = 1 ]; then tail -n "$n" "$LIVE_LOG"; exit 0; fi
+  exec tail -n "$n" -F "$LIVE_LOG"
+}
+
 cmd_doctor() {
   local t found=() n=0
   printf 'claude-task doctor\n'
@@ -607,7 +662,8 @@ cmd_doctor() {
   done
   [ ! -f "$LEDGER" ] || n=$(wc -l < "$LEDGER" | tr -d ' ')
   printf '  ledger       %s (%s runs)\n' "$LEDGER" "$n"
-  printf '  today        $%s spent%s\n' "$(spent_today)" "${CLAUDE_DAILY_BUDGET:+ of a \$$CLAUDE_DAILY_BUDGET daily budget}"
+  printf '  live log     %s\n' "$LIVE_LOG"
+  printf '  today      $%s spent%s\n' "$(spent_today)" "${CLAUDE_DAILY_BUDGET:+ of a \$$CLAUDE_DAILY_BUDGET daily budget}"
   for t in npm pnpm yarn bun node python3 pytest uv go cargo dotnet mvn gradle php composer ruby bundle make; do
     command -v "$t" >/dev/null 2>&1 && found+=("$t")
   done
@@ -625,6 +681,7 @@ case $cmd in
   scope) cmd_scope "$@" ;;
   runs) cmd_runs "$@" ;;
   usage) cmd_usage "$@" ;;
+  watch) cmd_watch "$@" ;;
   doctor) cmd_doctor ;;
   -h|--help|help) help_text; exit 0 ;;
   *) die2 "unknown command or tier '$cmd' (see claude-task --help)" ;;

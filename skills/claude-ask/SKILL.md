@@ -22,6 +22,7 @@ Haiku (the cheapest tier) and returns only the answer and where it found it.
   `claude-build`); questions about running systems (logs, metrics: `investigate-deployment`).
 
 ## Run (inside the project's git repository)
+Right before calling `claude-task`, tell the user which model is running (Haiku, or Sonnet with `--deep`).
 ```sh
 claude-task ask "where is the login rate limit applied, and what are its limits?"
 claude-task ask --deep "trace a chat message from the HTTP handler to the database write"

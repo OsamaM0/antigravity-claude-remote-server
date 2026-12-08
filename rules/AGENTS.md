@@ -18,6 +18,7 @@ A project's own `AGENTS.md` / `GEMINI.md` wins where it says something different
 | test what Claude did | `verify-change` | you run it; `claude-task scope <spec>` |
 | independent review of a diff | `claude-review` | `claude-task review` |
 | cost, limits, budget | `claude-usage` | `claude-task usage` / `runs` |
+| watch Claude CLI live | | `claude-task watch [N] [--once]` |
 | a bug in a running app | `investigate-deployment` | |
 | browser / UI tests on this server | `remote-headless-browser` | `agy-browser start` |
 
@@ -31,6 +32,9 @@ A project's own `AGENTS.md` / `GEMINI.md` wins where it says something different
 - Default to `claude-task auto`: it routes from the spec. Escalate (`--resume <id> --escalate`)
   only after the same failure twice; never start on Opus "to be safe".
 - Exit 4 means STOP (Claude's usage limit or the daily budget): tell the user, do not retry.
+- Before every `claude-task` call, tell the user in one short line (and in live status/focus) which
+  Claude model and tier is running. For `auto`, run the free `claude-task route <spec>` first so
+  you know the exact model. When you switch to verification, say Antigravity is now testing.
 
 ## Talking to Claude (token-efficient, deterministic)
 - One spec per outcome, from the `claude-build` template. No prose, no history, no pleasantries.
@@ -55,5 +59,7 @@ A project's own `AGENTS.md` / `GEMINI.md` wins where it says something different
 - Project facts (stack, test commands, environments, deploy branches, hosting) belong in the
   project's own `AGENTS.md`. If they are missing and you had to discover them, propose adding them.
 - Specs, plans, transcripts: the project's `.agents/runs/` (kept out of git).
+- Live stream of Claude CLI activity (model, tool calls): stderr and `~/.local/state/claude-task/live.log`,
+  or `claude-task watch` in another terminal. Open any run in Claude CLI with `claude --resume <session_id>`.
 - Browser / UI testing on this headless server: `remote-headless-browser` skill. Never refuse
   `/browser` because the server has no screen.
